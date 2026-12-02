@@ -22,17 +22,17 @@
 package org.luaj.vm2
 
 
-import kotlinx.coroutines.*
 import org.luaj.vm2.internal.*
-import kotlin.coroutines.EmptyCoroutineContext
-import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.createCoroutineUnintercepted
+import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 import kotlin.jvm.*
 import kotlin.native.concurrent.*
 
 /**
  * Subclass of [LuaValue] that implements
- * a lua coroutine thread using Java Threads.
+ * a lua coroutine backed by a Kotlin coroutine.
  *
  *
  * A LuaThread is typically created in response to a scripted call to
@@ -41,35 +41,16 @@ import kotlin.native.concurrent.*
  *
  * The threads must be initialized with the globals, so that
  * the global environment may be passed along according to rules of lua.
- * This is done via the constructor arguments [.LuaThread] or
- * [.LuaThread].
  *
  *
- * The utility classes [org.luaj.vm2.lib.jse.JsePlatform] and
- * [org.luaj.vm2.lib.jme.JmePlatform]
- * see to it that this [Globals] are initialized properly.
+ * Each lua coroutine runs as a Kotlin coroutine in the context of the code that first
+ * resumes it, so suspend functions called from lua run on that dispatcher. It is not a child
+ * job of that code. Lua can yield from anywhere on the suspending call path, but not across
+ * calls made through the non-suspending API, such as metamethods.
  *
  *
- * The behavior of coroutine threads matches closely the behavior
- * of C coroutine library.  However, because of the use of Java threads
- * to manage call state, it is possible to yield from anywhere in luaj.
- *
- *
- * Each Java thread wakes up at regular intervals and checks a weak reference
- * to determine if it can ever be resumed.  If not, it throws
- * [OrphanedThread] which is an [Error].
- * Applications should not catch [OrphanedThread], because it can break
- * the thread safety of luaj.  The value controlling the polling interval
- * is [.thread_orphan_check_interval] and may be set by the user.
- *
- *
- * There are two main ways to abandon a coroutine.  The first is to call
- * `yield()` from lua, or equivalently [Globals.yield],
- * and arrange to have it never resumed possibly by values passed to yield.
- * The second is to throw [OrphanedThread], which should put the thread
- * in a dead state.   In either case all references to the thread must be
- * dropped, and the garbage collector must run for the thread to be
- * garbage collected.
+ * A coroutine that is yielded and never resumed again needs no cleanup: once all references
+ * to its [LuaThread] are dropped, the garbage collector frees it like any other object.
  *
  *
  * @see LuaValue
@@ -188,64 +169,66 @@ class LuaThread : LuaValue {
         @kotlin.jvm.JvmField
         var status = LuaThread.STATUS_INITIAL
 
-        //@Synchronized
-        suspend fun runSuspend() {
+        /** The caller of [lua_resume], waiting for this coroutine to yield, return or fail. */
+        private var resumer: Continuation<Unit>? = null
+
+        /** This coroutine, waiting in [lua_yield] for the next [lua_resume]. */
+        private var yielded: Continuation<Varargs>? = null
+
+        private suspend fun runSuspend() {
             try {
                 val a = this.args
                 this.args = LuaValue.NONE
-                //println("!!!!!!!!! [1]")
                 this.result = function!!.invokeSuspend(a)
-                //println("!!!!!!!!! [2]")
             } catch (t: Throwable) {
-                this.error = t.message
-                //t.printStackTrace()
+                this.error = t.message ?: t.toString()
             } finally {
                 this.status = LuaThread.STATUS_DEAD
-                yielded?.complete(Unit)
-                resume?.complete(Unit)
-                yielded = null
-                resume = null
+                handBackToResumer()
             }
         }
 
+        private fun handBackToResumer() {
+            val r = resumer ?: return
+            resumer = null
+            r.resume(Unit)
+        }
+
+        /**
+         * Transfers control to this coroutine until it yields, returns or fails.
+         *
+         * The coroutine runs on the caller's stack. If it yields without suspending in between,
+         * the caller continues without a dispatch. If the coroutine suspends in some other
+         * suspend function first, the caller suspends too and is resumed through its own
+         * dispatcher once the coroutine yields.
+         */
         suspend fun lua_resume(new_thread: LuaThread, args: Varargs): Varargs {
-            //Exception().printStackTrace()
             val previous_thread = globals.running
             try {
                 globals.running = new_thread
-                this.args = args
-                yielded = CompletableDeferred()
-                //println("RESUME $this")
-                if (this.status == STATUS_INITIAL) {
-                    this.status = STATUS_RUNNING
-                    val name = "Coroutine-" + ++coroutine_count
-                    val job = CoroutineScope(coroutineContext).launch() {
-                        try {
-                            this@State.runSuspend()
-                            //println("!!!! Coroutine completed normally!")
-                        //} catch (e: Throwable) {
-                        //    e.printStackTrace()
-                        //    println("!!!! Coroutine completed! with error ${e.message}")
-                        } finally {
-                            //println("!!!! Coroutine completed! with=${this@State.result}")
-                        }
-                    }
-                    //println("### $name = $job")
-                } else {
-                    resume?.complete(Unit)
-                }
                 previous_thread?.state?.status = STATUS_NORMAL
+                val starting = this.status == STATUS_INITIAL
                 this.status = STATUS_RUNNING
-                //println("Waiting...")
-                yielded?.await()
-                //println("Finished waiting")
-                //println("/RESUME $this")
+                suspendCoroutine<Unit> { caller ->
+                    resumer = caller
+                    if (starting) {
+                        ++coroutine_count
+                        this.args = args
+                        // Not a child job of the caller: a coroutine that is never resumed again
+                        // is just an unreachable continuation, which the garbage collector frees.
+                        suspend { runSuspend() }
+                            .createCoroutineUnintercepted(Continuation(caller.context) { it.getOrThrow() })
+                            .resume(Unit)
+                    } else {
+                        val c = yielded!!
+                        yielded = null
+                        c.resume(args)
+                    }
+                }
                 return when {
                     this.error != null -> LuaValue.varargsOf(LuaValue.BFALSE, LuaValue.valueOf(this.error!!))
                     else -> LuaValue.varargsOf(LuaValue.BTRUE, this.result)
                 }
-            } catch (ie: InterruptedException) {
-                throw OrphanedThread()
             } finally {
                 this.args = LuaValue.NONE
                 this.result = LuaValue.NONE
@@ -255,53 +238,15 @@ class LuaThread : LuaValue {
             }
         }
 
-        var yielded: CompletableDeferred<Unit>? = null
-        var resume: CompletableDeferred<Unit>? = null
-
+        /** Suspends this coroutine, handing [args] to its resumer, until it is resumed again. */
         suspend fun lua_yield(args: Varargs): Varargs {
-            //Exception().printStackTrace()
-            //try {
-            //println("!!yield ${lua_thread.get()}")
-            //println("YIELD[1]")
-            this.resume = CompletableDeferred()
-            this.result = args
-            this.status = STATUS_SUSPENDED
-            yielded?.complete(Unit)
-            do {
-                withTimeout(globals.thread_orphan_check_interval) {
-                    resume?.await()
-                }
-                if (this.lua_thread.get() == null) {
-                    this.status = STATUS_DEAD
-                    throw OrphanedThread()
-                }
-            } while (this.status == STATUS_SUSPENDED)
-
-        //} finally {
-            //this.args = LuaValue.NONE
-            //println("YIELD[2]")
-            return this.args
-            //}
-
-            //try {
-            //    this.result = args
-            //    this.status = STATUS_SUSPENDED
-            //    (this )._notify()
-            //    do {
-            //        (this )._wait(thread_orphan_check_interval)
-            //        if (this.lua_thread.get() == null) {
-            //            this.status = STATUS_DEAD
-            //            throw OrphanedThread()
-            //        }
-            //    } while (this.status == STATUS_SUSPENDED)
-            //    return this.args
-            //} catch (ie: InterruptedException) {
-            //    this.status = STATUS_DEAD
-            //    throw OrphanedThread()
-            //} finally {
-            //    this.args = LuaValue.NONE
-            //    this.result = LuaValue.NONE
-            //}
+            if (resumer == null) throw LuaError("attempt to yield from outside a coroutine")
+            return suspendCoroutine { self ->
+                yielded = self
+                this.result = args
+                this.status = STATUS_SUSPENDED
+                handBackToResumer()
+            }
         }
     }
 
@@ -317,16 +262,8 @@ class LuaThread : LuaValue {
         /** The current number of coroutines.  Should not be set.  */
         var coroutine_count = 0
 
-        /** Polling interval, in milliseconds, which each thread uses while waiting to
-         * return from a yielded state to check if the lua threads is no longer
-         * referenced and therefore should be garbage collected.
-         * A short polling interval for many threads will consume server resources.
-         * Orphaned threads cannot be detected and collected unless garbage
-         * collection is run.  This can be changed by Java startup code if desired.
-         */
+        /** No longer used: suspended coroutines are not polled. Kept for source compatibility. */
         var thread_orphan_check_interval: Long = 5000
-        //var thread_orphan_check_interval: Long = 500
-        //var thread_orphan_check_interval: Long = 100
 
         const val STATUS_INITIAL = 0
         const val STATUS_SUSPENDED = 1
