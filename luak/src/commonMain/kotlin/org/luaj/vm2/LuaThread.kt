@@ -22,6 +22,7 @@
 package org.luaj.vm2
 
 
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.luaj.vm2.internal.*
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.createCoroutineUnintercepted
@@ -201,6 +202,9 @@ class LuaThread : LuaValue {
          * the caller continues without a dispatch. If the coroutine suspends in some other
          * suspend function first, the caller suspends too and is resumed through its own
          * dispatcher once the coroutine yields.
+         *
+         * Cancelling the caller stops this wait with a [kotlinx.coroutines.CancellationException].
+         * The coroutine itself is left as it is; if it later yields, it can be resumed again.
          */
         suspend fun lua_resume(new_thread: LuaThread, args: Varargs): Varargs {
             val previous_thread = globals.running
@@ -209,7 +213,7 @@ class LuaThread : LuaValue {
                 previous_thread?.state?.status = STATUS_NORMAL
                 val starting = this.status == STATUS_INITIAL
                 this.status = STATUS_RUNNING
-                suspendCoroutine<Unit> { caller ->
+                suspendCancellableCoroutine<Unit> { caller ->
                     resumer = caller
                     if (starting) {
                         ++coroutine_count
