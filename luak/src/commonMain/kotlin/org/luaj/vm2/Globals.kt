@@ -125,6 +125,7 @@ open class Globals(
     val runtime: LuaRuntime = LuaRuntime()
 ) : LuaTable() {
 
+    /** No longer used: suspended coroutines are not polled. Kept for source compatibility. */
     var thread_orphan_check_interval: Long = LuaThread.thread_orphan_check_interval
 
     /** The current default input stream.  */

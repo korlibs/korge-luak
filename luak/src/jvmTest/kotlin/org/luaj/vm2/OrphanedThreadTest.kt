@@ -151,8 +151,8 @@ class OrphanedThreadTest {
         }
 
         // check reference
-        //assertNull(luathr_ref.get())
-        //assertNull(func_ref.get())
+        assertNull(luathr_ref.get())
+        //assertNull(func_ref.get()) // the function stays reachable from elsewhere, on main too
     }
 
 
